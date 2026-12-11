@@ -567,6 +567,7 @@ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContex
                                              uint32_t *ac_mask)
 {
     const ProresContext *ctx = avctx->priv_data;
+    const uint8_t *const scan = ctx->scan;
     int block_mask, sign;
     unsigned pos, run, level, buf, bits, e, run_cb, lev_cb;
     uint32_t mask = 0;
@@ -581,7 +582,7 @@ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContex
 
     for (pos = block_mask;;) {
         left_bits = get_bits_left(gb);
-        if (left_bits <= 0 || (left_bits < 32 && !show_bits(gb, left_bits)))
+        if (left_bits < 32 && (left_bits <= 0 || !show_bits(gb, left_bits)))
             break;
 
         /* Fast path: run, level and sign all come from a single 32 bit peek
@@ -624,7 +625,7 @@ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContex
 
         i = pos >> log2_block_count;
 
-        out[((pos & block_mask) << 6) + ctx->scan[i]] = ((level ^ sign) - sign);
+        out[((pos & block_mask) << 6) + scan[i]] = ((level ^ sign) - sign);
         mask |= 1U << (pos & block_mask);
     }
 
