@@ -161,6 +161,31 @@ static void prores_idct_put_12_c(uint16_t *out, ptrdiff_t linesize, int16_t *blo
     put_pixels_12(out, linesize >> 1, block);
 }
 
+static av_always_inline void fill_block(uint16_t *out, ptrdiff_t linesize, unsigned val)
+{
+    const uint64_t v = val * UINT64_C(0x0001000100010001);
+
+    for (int y = 0; y < 8; y++) {
+        AV_WN64(out,     v);
+        AV_WN64(out + 4, v);
+        out = (uint16_t *)((uint8_t *)out + linesize);
+    }
+}
+
+/* The DC-only functions below give the same result as the full IDCTs above:
+ * the row transform turns the DC into (dc + 1) >> 1 for the whole first row,
+ * and the column transform of a column having only its first entry set is
+ * W4 * (entry + rounding) >> COL_SHIFT. */
+static void prores_idct_dc_put_10_c(uint16_t *out, ptrdiff_t linesize, int dc)
+{
+    fill_block(out, linesize, CLIP_10((16384 * (((dc + 1) >> 1) + 8192 + 8)) >> 18));
+}
+
+static void prores_idct_dc_put_12_c(uint16_t *out, ptrdiff_t linesize, int dc)
+{
+    fill_block(out, linesize, CLIP_12((32767 * (((dc + 1) >> 1) + 8192 + 2)) >> 17));
+}
+
 static void prores_idct_put_bayer_12_c(uint16_t *out, ptrdiff_t linesize,
                                        int32_t *block, const int16_t *qmat,
                                        const uint16_t *lin_curve)
@@ -173,10 +198,12 @@ av_cold void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample)
 {
     if (bits_per_raw_sample == 10) {
         dsp->idct_put = prores_idct_put_10_c;
+        dsp->idct_dc_put = prores_idct_dc_put_10_c;
         dsp->idct_permutation_type = FF_IDCT_PERM_NONE;
     } else {
         av_assert1(bits_per_raw_sample == 12);
         dsp->idct_put = prores_idct_put_12_c;
+        dsp->idct_dc_put = prores_idct_dc_put_12_c;
         dsp->idct_put_bayer = prores_idct_put_bayer_12_c;
         dsp->idct_permutation_type = FF_IDCT_PERM_NONE;
     }
