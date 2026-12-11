@@ -647,14 +647,18 @@ static av_always_inline void idct_put_block(const ProresContext *ctx, uint16_t *
         ctx->prodsp.idct_dc_put(dst, dst_stride, dc);
 }
 
-/* The whole matrix is only needed if some block has AC coefficients. */
+/* The whole matrix is only needed if some block has AC coefficients;
+ * otherwise the AC entries only ever multiply zeros, so any value will do. */
 static av_always_inline void scale_qmat(int16_t *dst, const uint8_t *qmat,
                                         int qscale, int has_ac)
 {
-    dst[0] = qmat[0] * qscale;
-    if (has_ac)
-        for (int i = 1; i < 64; i++)
+    if (has_ac) {
+        for (int i = 0; i < 64; i++)
             dst[i] = qmat[i] * qscale;
+    } else {
+        memset(dst, 0, 64 * sizeof(*dst));
+        dst[0] = qmat[0] * qscale;
+    }
 }
 
 static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
