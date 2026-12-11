@@ -622,10 +622,14 @@ static av_always_inline void idct_put_block(const ProresContext *ctx, uint16_t *
                                             ptrdiff_t dst_stride, int16_t *block,
                                             const int16_t *qmat, int has_ac)
 {
-    if (has_ac)
+    const int dc = (int16_t)(block[0] * qmat[0]);
+
+    /* Out of range DCs, which only damaged streams have, go through the full
+     * IDCT, as the optimized IDCTs may overflow differently from the C one. */
+    if (has_ac || (unsigned)(dc + 24576) >= 49152)
         ctx->prodsp.idct_put(dst, dst_stride, block, qmat);
     else
-        ctx->prodsp.idct_dc_put(dst, dst_stride, (int16_t)(block[0] * qmat[0]));
+        ctx->prodsp.idct_dc_put(dst, dst_stride, dc);
 }
 
 static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
