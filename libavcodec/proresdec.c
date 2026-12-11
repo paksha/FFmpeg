@@ -494,13 +494,17 @@ static int decode_picture_header(AVCodecContext *avctx, const uint8_t *buf, cons
         skip_bits(gb, bits);                                            \
     } while (0)
 
-/* Codewords of at most CODE_LUT_BITS bits are decoded with a table lookup:
- * code_lut[codebook index][next CODE_LUT_BITS bits] is (value << 4) | length,
+/* Run and level codewords of at most CODE_LUT_BITS bits are decoded with a
+ * table lookup: {run,lev}_lut[codebook index][next CODE_LUT_BITS bits] is
+ * (value << 7) | (index of the codebook of the next codeword << 4) | length,
  * or 0 if the codeword is longer than that. */
 #define CODE_LUT_BITS 10
 enum { CB_04, CB_05, CB_06, CB_0A, CB_28, CB_29, CB_4C, CB_NB };
 static const uint8_t lut_codebooks[CB_NB] = { 0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x4C };
-static uint16_t code_lut[CB_NB][1 << CODE_LUT_BITS];
+static const uint8_t run_to_cb[16] = { CB_06, CB_06, CB_05, CB_05, CB_04, CB_29, CB_29, CB_29, CB_29, CB_28, CB_28, CB_28, CB_28, CB_28, CB_28, CB_4C };
+static const uint8_t lev_to_cb[10] = { CB_04, CB_0A, CB_05, CB_06, CB_04, CB_28, CB_28, CB_28, CB_28, CB_4C };
+static uint16_t run_lut[CB_NB][1 << CODE_LUT_BITS];
+static uint16_t lev_lut[CB_NB][1 << CODE_LUT_BITS];
 
 static int decode_codeword_slow(unsigned codebook, unsigned buf, unsigned *nb_bits)
 {
@@ -516,21 +520,12 @@ static av_cold void init_code_lut(void)
         for (unsigned i = 1; i < 1 << CODE_LUT_BITS; i++) {
             unsigned bits;
             int val = decode_codeword_slow(lut_codebooks[cb], i << (32 - CODE_LUT_BITS), &bits);
-            if (val >= 0 && bits <= CODE_LUT_BITS)
-                code_lut[cb][i] = (val << 4) | bits;
+            if (val >= 0 && val < 512 && bits <= CODE_LUT_BITS) {
+                run_lut[cb][i] = (val << 7) | (run_to_cb[FFMIN(val,     15)] << 4) | bits;
+                lev_lut[cb][i] = (val << 7) | (lev_to_cb[FFMIN(val + 1,  9)] << 4) | bits;
+            }
         }
 }
-
-#define DECODE_CODEWORD_LUT(val, cb, buf, nb_bits)                      \
-    do {                                                                \
-        unsigned e = code_lut[cb][buf >> (32 - CODE_LUT_BITS)];         \
-        if (e) {                                                        \
-            val     = e >> 4;                                           \
-            nb_bits = e & 15;                                           \
-        } else {                                                        \
-            DECODE_CODEWORD_BUF(val, lut_codebooks[cb], buf, nb_bits);  \
-        }                                                               \
-    } while (0)
 
 #define TOSIGNED(x) (((x) >> 1) ^ (-((x) & 1)))
 
@@ -563,8 +558,6 @@ static av_always_inline int decode_dc_coeffs(GetBitContext *gb, int16_t *out,
 }
 
 // adaptive codebook switching lut according to previous run/level values
-static const uint8_t run_to_cb[16] = { CB_06, CB_06, CB_05, CB_05, CB_04, CB_29, CB_29, CB_29, CB_29, CB_28, CB_28, CB_28, CB_28, CB_28, CB_28, CB_4C };
-static const uint8_t lev_to_cb[10] = { CB_04, CB_0A, CB_05, CB_06, CB_04, CB_28, CB_28, CB_28, CB_28, CB_4C };
 
 /**
  * @param[out] ac_mask bit i is set if block i has any AC coefficient coded
@@ -575,13 +568,13 @@ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContex
 {
     const ProresContext *ctx = avctx->priv_data;
     int block_mask, sign;
-    unsigned pos, run, level, buf, bits;
+    unsigned pos, run, level, buf, bits, e, run_cb, lev_cb;
     uint32_t mask = 0;
     int max_coeffs, i, left_bits;
     int log2_block_count = av_log2(blocks_per_slice);
 
-    run   = 4;
-    level = 2;
+    run_cb = run_to_cb[4];
+    lev_cb = lev_to_cb[2];
 
     max_coeffs = 64 << log2_block_count;
     block_mask = blocks_per_slice - 1;
@@ -591,22 +584,43 @@ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContex
         if (left_bits <= 0 || (left_bits < 32 && !show_bits(gb, left_bits)))
             break;
 
+        /* Fast path: run, level and sign all come from a single 32 bit peek
+         * when both codewords are short enough to be in the tables. */
         buf = show_bits(gb, 32);
-        DECODE_CODEWORD_LUT(run, run_to_cb[FFMIN(run,  15)], buf, bits);
-        skip_bits(gb, bits);
+        e = run_lut[run_cb][buf >> (32 - CODE_LUT_BITS)];
+        if (e) {
+            run    = e >> 7;
+            run_cb = (e >> 4) & 7;
+            bits   = e & 15;
+            buf  <<= bits;
+            e = lev_lut[lev_cb][buf >> (32 - CODE_LUT_BITS)];
+        } else {
+            DECODE_CODEWORD_BUF(run, lut_codebooks[run_cb], buf, bits);
+            run_cb = run_to_cb[FFMIN(run, 15)];
+        }
         pos += run + 1;
         if (pos >= max_coeffs) {
             av_log(avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", pos, max_coeffs);
             return AVERROR_INVALIDDATA;
         }
 
-        /* the level codeword is at most 31 bits long,
-         * so the sign bit following it is in buf as well */
-        buf = show_bits(gb, 32);
-        DECODE_CODEWORD_LUT(level, lev_to_cb[FFMIN(level, 9)], buf, bits);
-        level += 1;
-        sign = -(int)((buf >> (31 - bits)) & 1);
-        skip_bits(gb, bits + 1);
+        if (e) {
+            unsigned len = e & 15;
+            level  = (e >> 7) + 1;
+            lev_cb = (e >> 4) & 7;
+            sign   = -(int)((buf >> (31 - len)) & 1);
+            skip_bits(gb, bits + len + 1);
+        } else {
+            /* the level codeword is at most 31 bits long,
+             * so the sign bit following it is in buf as well */
+            skip_bits(gb, bits);
+            buf = show_bits(gb, 32);
+            DECODE_CODEWORD_BUF(level, lut_codebooks[lev_cb], buf, bits);
+            level += 1;
+            lev_cb = lev_to_cb[FFMIN(level, 9)];
+            sign = -(int)((buf >> (31 - bits)) & 1);
+            skip_bits(gb, bits + 1);
+        }
 
         i = pos >> log2_block_count;
 
@@ -632,13 +646,24 @@ static av_always_inline void idct_put_block(const ProresContext *ctx, uint16_t *
         ctx->prodsp.idct_dc_put(dst, dst_stride, dc);
 }
 
+/* The whole matrix is only needed if some block has AC coefficients. */
+static av_always_inline void scale_qmat(int16_t *dst, const uint8_t *qmat,
+                                        int qscale, int has_ac)
+{
+    dst[0] = qmat[0] * qscale;
+    if (has_ac)
+        for (int i = 1; i < 64; i++)
+            dst[i] = qmat[i] * qscale;
+}
+
 static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
                              uint16_t *dst, int dst_stride,
                              const uint8_t *buf, unsigned buf_size,
-                             const int16_t *qmat)
+                             const uint8_t *qmat_unscaled, int qscale)
 {
     const ProresContext *ctx = avctx->priv_data;
     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
+    LOCAL_ALIGNED_16(int16_t, qmat, [64]);
     int16_t *block;
     GetBitContext gb;
     int i, blocks_per_slice = slice->mb_count<<2;
@@ -654,6 +679,8 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
         return ret;
     if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice, &ac_mask)) < 0)
         return ret;
+
+    scale_qmat(qmat, qmat_unscaled, qscale, !!ac_mask);
 
     block = blocks;
     for (i = 0; i < slice->mb_count; i++) {
@@ -671,10 +698,12 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
 static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
                                uint16_t *dst, int dst_stride,
                                const uint8_t *buf, unsigned buf_size,
-                               const int16_t *qmat, int log2_blocks_per_mb)
+                               const uint8_t *qmat_unscaled, int qscale,
+                               int log2_blocks_per_mb)
 {
     ProresContext *ctx = avctx->priv_data;
     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
+    LOCAL_ALIGNED_16(int16_t, qmat, [64]);
     int16_t *block;
     GetBitContext gb;
     int i, j, blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
@@ -693,6 +722,8 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
         if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice, &ac_mask)) < 0)
             return ret;
     }
+
+    scale_qmat(qmat, qmat_unscaled, qscale, !!ac_mask);
 
     block = blocks;
     for (i = 0; i < slice->mb_count; i++) {
@@ -744,12 +775,10 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int 
     SliceContext *slice = &ctx->slices[jobnr];
     const uint8_t *buf = slice->data;
     AVFrame *pic = ctx->frame;
-    int i, hdr_size, qscale, log2_chroma_blocks_per_mb;
+    int hdr_size, qscale, log2_chroma_blocks_per_mb;
     int luma_stride, chroma_stride;
     int y_data_size, u_data_size, v_data_size, a_data_size, offset;
     uint8_t *dest_y, *dest_u, *dest_v;
-    LOCAL_ALIGNED_16(int16_t, qmat_luma_scaled,  [64]);
-    LOCAL_ALIGNED_16(int16_t, qmat_chroma_scaled,[64]);
     int mb_x_shift;
     int ret;
 
@@ -775,11 +804,6 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int 
     }
 
     buf += hdr_size;
-
-    for (i = 0; i < 64; i++) {
-        qmat_luma_scaled  [i] = ctx->qmat_luma  [i] * qscale;
-        qmat_chroma_scaled[i] = ctx->qmat_chroma[i] * qscale;
-    }
 
     if (ctx->frame_type == 0) {
         luma_stride   = pic->linesize[0];
@@ -811,20 +835,20 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int 
     }
 
     ret = decode_slice_luma(avctx, slice, (uint16_t*)dest_y, luma_stride,
-                            buf, y_data_size, qmat_luma_scaled);
+                            buf, y_data_size, ctx->qmat_luma, qscale);
     if (ret < 0)
         return ret;
 
     if (!(avctx->flags & AV_CODEC_FLAG_GRAY)) {
         ret = decode_slice_chroma(avctx, slice, (uint16_t*)dest_u, chroma_stride,
                                   buf + y_data_size, u_data_size,
-                                  qmat_chroma_scaled, log2_chroma_blocks_per_mb);
+                                  ctx->qmat_chroma, qscale, log2_chroma_blocks_per_mb);
         if (ret < 0)
             return ret;
 
         ret = decode_slice_chroma(avctx, slice, (uint16_t*)dest_v, chroma_stride,
                                   buf + y_data_size + u_data_size, v_data_size,
-                                  qmat_chroma_scaled, log2_chroma_blocks_per_mb);
+                                  ctx->qmat_chroma, qscale, log2_chroma_blocks_per_mb);
         if (ret < 0)
             return ret;
     }
