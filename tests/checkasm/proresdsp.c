@@ -106,4 +106,27 @@ void checkasm_check_proresdsp(void)
     }
 
     report("prores_idct_put_12");
+
+    if (check_func(dsp.idct_dc_put, "prores_idct_dc_put_12")) {
+        declare_func(void, uint16_t *dst, ptrdiff_t linesize, int dc);
+
+        memset(src_block, 0, sizeof(src_block));
+        for (int i = 0; i < BLOCK_SIZE; ++i)
+            src_qmat[i] = 1 + (rnd() % 255);
+
+        /* check all the dequantized DC values against the full IDCT */
+        for (int dc = INT16_MIN; dc <= INT16_MAX; dc++) {
+            src_block[0] = dc;
+            ref_idct_put_12(dst_ref, 16, src_block, src_qmat);
+
+            call_new(dst_new, 16, (int16_t)(src_block[0] * src_qmat[0]));
+
+            if (memcmp(dst_ref, dst_new, BLOCK_SIZE * sizeof(*dst_ref)))
+                fail();
+        }
+
+        bench_new(dst_new, 16, 1234);
+    }
+
+    report("prores_idct_dc_put_12");
 }

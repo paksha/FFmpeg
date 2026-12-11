@@ -30,6 +30,11 @@ typedef struct ProresDSPContext {
     int idct_permutation_type;
     uint8_t idct_permutation[64];
     void (*idct_put)(uint16_t *out, ptrdiff_t linesize, int16_t *block, const int16_t *qmat);
+    /**
+     * Equivalent of idct_put() for a block whose only nonzero coefficient
+     * is the DC; dc is the dequantized DC, i.e. (int16_t)(block[0] * qmat[0]).
+     */
+    void (*idct_dc_put)(uint16_t *out, ptrdiff_t linesize, int dc);
     void (*idct_put_bayer)(uint16_t *out, ptrdiff_t linesize, int32_t *block, const int16_t *qmat,
                            const uint16_t *lin_curve);
 } ProresDSPContext;

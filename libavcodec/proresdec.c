@@ -33,6 +33,7 @@
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/pixdesc.h"
+#include "libavutil/thread.h"
 
 #include "avcodec.h"
 #include "codec_internal.h"
@@ -134,9 +135,14 @@ static void unpack_alpha_12(GetBitContext *gb, uint16_t *dst, int num_coeffs,
     }
 }
 
+static void init_code_lut(void);
+
 static av_cold int decode_init(AVCodecContext *avctx)
 {
+    static AVOnce init_static_once = AV_ONCE_INIT;
     ProresContext *ctx = avctx->priv_data;
+
+    ff_thread_once(&init_static_once, init_code_lut);
 
     avctx->bits_per_raw_sample = 10;
 
@@ -449,12 +455,12 @@ static int decode_picture_header(AVCodecContext *avctx, const uint8_t *buf, cons
     return pic_data_size;
 }
 
-#define DECODE_CODEWORD(val, codebook, gb)                              \
+/* Decode a codeword from the upper bits of buf; nb_bits is set to its length,
+ * which is at most 31. */
+#define DECODE_CODEWORD_BUF(val, codebook, buf, nb_bits)                \
     do {                                                                \
         unsigned int rice_order, exp_order, switch_bits;                \
-        unsigned int q, buf, bits;                                      \
-                                                                        \
-        buf = show_bits(gb, 32); /* We really need 32 bits */           \
+        unsigned int q;                                                 \
                                                                         \
         /* number of bits to switch between rice and exp golomb */      \
         switch_bits =  codebook & 3;                                    \
@@ -464,20 +470,65 @@ static int decode_picture_header(AVCodecContext *avctx, const uint8_t *buf, cons
         q = 31 - av_log2(buf);                                          \
                                                                         \
         if (q > switch_bits) { /* exp golomb */                         \
-            bits = exp_order - switch_bits + (q<<1);                    \
-            if (bits > 31)                                              \
+            nb_bits = exp_order - switch_bits + (q<<1);                 \
+            if (nb_bits > 31)                                           \
                 return AVERROR_INVALIDDATA;                             \
-            val = (buf >> (32 - bits)) - (1 << exp_order) +             \
+            val = (buf >> (32 - nb_bits)) - (1 << exp_order) +          \
                 ((switch_bits + 1) << rice_order);                      \
-            skip_bits(gb, bits);                                        \
         } else if (rice_order) {                                        \
-            bits = q + 1 + rice_order;                                  \
+            nb_bits = q + 1 + rice_order;                               \
             val = (q << rice_order) +                                   \
-                ((buf >> (32 - bits)) & ((1u << rice_order) - 1));      \
-            skip_bits(gb, bits);                                        \
+                ((buf >> (32 - nb_bits)) & ((1u << rice_order) - 1));   \
         } else {                                                        \
             val = q;                                                    \
-            skip_bits(gb, q + 1);                                       \
+            nb_bits = q + 1;                                            \
+        }                                                               \
+    } while (0)
+
+#define DECODE_CODEWORD(val, codebook, gb)                              \
+    do {                                                                \
+        unsigned int buf, bits;                                         \
+                                                                        \
+        buf = show_bits(gb, 32); /* We really need 32 bits */           \
+        DECODE_CODEWORD_BUF(val, codebook, buf, bits);                  \
+        skip_bits(gb, bits);                                            \
+    } while (0)
+
+/* Codewords of at most CODE_LUT_BITS bits are decoded with a table lookup:
+ * code_lut[codebook index][next CODE_LUT_BITS bits] is (value << 4) | length,
+ * or 0 if the codeword is longer than that. */
+#define CODE_LUT_BITS 10
+enum { CB_04, CB_05, CB_06, CB_0A, CB_28, CB_29, CB_4C, CB_NB };
+static const uint8_t lut_codebooks[CB_NB] = { 0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x4C };
+static uint16_t code_lut[CB_NB][1 << CODE_LUT_BITS];
+
+static int decode_codeword_slow(unsigned codebook, unsigned buf, unsigned *nb_bits)
+{
+    unsigned val, bits;
+    DECODE_CODEWORD_BUF(val, codebook, buf, bits);
+    *nb_bits = bits;
+    return val;
+}
+
+static av_cold void init_code_lut(void)
+{
+    for (int cb = 0; cb < CB_NB; cb++)
+        for (unsigned i = 1; i < 1 << CODE_LUT_BITS; i++) {
+            unsigned bits;
+            int val = decode_codeword_slow(lut_codebooks[cb], i << (32 - CODE_LUT_BITS), &bits);
+            if (val >= 0 && bits <= CODE_LUT_BITS)
+                code_lut[cb][i] = (val << 4) | bits;
+        }
+}
+
+#define DECODE_CODEWORD_LUT(val, cb, buf, nb_bits)                      \
+    do {                                                                \
+        unsigned e = code_lut[cb][buf >> (32 - CODE_LUT_BITS)];         \
+        if (e) {                                                        \
+            val     = e >> 4;                                           \
+            nb_bits = e & 15;                                           \
+        } else {                                                        \
+            DECODE_CODEWORD_BUF(val, lut_codebooks[cb], buf, nb_bits);  \
         }                                                               \
     } while (0)
 
@@ -512,15 +563,20 @@ static av_always_inline int decode_dc_coeffs(GetBitContext *gb, int16_t *out,
 }
 
 // adaptive codebook switching lut according to previous run/level values
-static const uint8_t run_to_cb[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C };
-static const uint8_t lev_to_cb[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C };
+static const uint8_t run_to_cb[16] = { CB_06, CB_06, CB_05, CB_05, CB_04, CB_29, CB_29, CB_29, CB_29, CB_28, CB_28, CB_28, CB_28, CB_28, CB_28, CB_4C };
+static const uint8_t lev_to_cb[10] = { CB_04, CB_0A, CB_05, CB_06, CB_04, CB_28, CB_28, CB_28, CB_28, CB_4C };
 
+/**
+ * @param[out] ac_mask bit i is set if block i has any AC coefficient coded
+ */
 static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContext *gb,
-                                             int16_t *out, int blocks_per_slice)
+                                             int16_t *out, int blocks_per_slice,
+                                             uint32_t *ac_mask)
 {
     const ProresContext *ctx = avctx->priv_data;
     int block_mask, sign;
-    unsigned pos, run, level;
+    unsigned pos, run, level, buf, bits;
+    uint32_t mask = 0;
     int max_coeffs, i, left_bits;
     int log2_block_count = av_log2(blocks_per_slice);
 
@@ -535,23 +591,41 @@ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContex
         if (left_bits <= 0 || (left_bits < 32 && !show_bits(gb, left_bits)))
             break;
 
-        DECODE_CODEWORD(run, run_to_cb[FFMIN(run,  15)], gb);
+        buf = show_bits(gb, 32);
+        DECODE_CODEWORD_LUT(run, run_to_cb[FFMIN(run,  15)], buf, bits);
+        skip_bits(gb, bits);
         pos += run + 1;
         if (pos >= max_coeffs) {
             av_log(avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", pos, max_coeffs);
             return AVERROR_INVALIDDATA;
         }
 
-        DECODE_CODEWORD(level, lev_to_cb[FFMIN(level, 9)], gb);
+        /* the level codeword is at most 31 bits long,
+         * so the sign bit following it is in buf as well */
+        buf = show_bits(gb, 32);
+        DECODE_CODEWORD_LUT(level, lev_to_cb[FFMIN(level, 9)], buf, bits);
         level += 1;
+        sign = -(int)((buf >> (31 - bits)) & 1);
+        skip_bits(gb, bits + 1);
 
         i = pos >> log2_block_count;
 
-        sign = -(int)get_bits1(gb);
         out[((pos & block_mask) << 6) + ctx->scan[i]] = ((level ^ sign) - sign);
+        mask |= 1U << (pos & block_mask);
     }
 
+    *ac_mask = mask;
     return 0;
+}
+
+static av_always_inline void idct_put_block(const ProresContext *ctx, uint16_t *dst,
+                                            ptrdiff_t dst_stride, int16_t *block,
+                                            const int16_t *qmat, int has_ac)
+{
+    if (has_ac)
+        ctx->prodsp.idct_put(dst, dst_stride, block, qmat);
+    else
+        ctx->prodsp.idct_dc_put(dst, dst_stride, (int16_t)(block[0] * qmat[0]));
 }
 
 static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
@@ -564,6 +638,7 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
     int16_t *block;
     GetBitContext gb;
     int i, blocks_per_slice = slice->mb_count<<2;
+    uint32_t ac_mask;
     int ret;
 
     for (i = 0; i < blocks_per_slice; i++)
@@ -573,15 +648,16 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
 
     if ((ret = decode_dc_coeffs(&gb, blocks, blocks_per_slice)) < 0)
         return ret;
-    if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice)) < 0)
+    if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice, &ac_mask)) < 0)
         return ret;
 
     block = blocks;
     for (i = 0; i < slice->mb_count; i++) {
-        ctx->prodsp.idct_put(dst, dst_stride, block+(0<<6), qmat);
-        ctx->prodsp.idct_put(dst             +8, dst_stride, block+(1<<6), qmat);
-        ctx->prodsp.idct_put(dst+4*dst_stride  , dst_stride, block+(2<<6), qmat);
-        ctx->prodsp.idct_put(dst+4*dst_stride+8, dst_stride, block+(3<<6), qmat);
+        idct_put_block(ctx, dst,                  dst_stride, block+(0<<6), qmat, ac_mask & 1);
+        idct_put_block(ctx, dst             +8,   dst_stride, block+(1<<6), qmat, ac_mask & 2);
+        idct_put_block(ctx, dst+4*dst_stride,     dst_stride, block+(2<<6), qmat, ac_mask & 4);
+        idct_put_block(ctx, dst+4*dst_stride+8,   dst_stride, block+(3<<6), qmat, ac_mask & 8);
+        ac_mask >>= 4;
         block += 4*64;
         dst += 16;
     }
@@ -598,6 +674,7 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
     int16_t *block;
     GetBitContext gb;
     int i, j, blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
+    uint32_t ac_mask = 0;
     int ret;
 
     for (i = 0; i < blocks_per_slice; i++)
@@ -609,15 +686,16 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
 
         if ((ret = decode_dc_coeffs(&gb, blocks, blocks_per_slice)) < 0)
             return ret;
-        if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice)) < 0)
+        if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice, &ac_mask)) < 0)
             return ret;
     }
 
     block = blocks;
     for (i = 0; i < slice->mb_count; i++) {
         for (j = 0; j < log2_blocks_per_mb; j++) {
-            ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
-            ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
+            idct_put_block(ctx, dst,              dst_stride, block+(0<<6), qmat, ac_mask & 1);
+            idct_put_block(ctx, dst+4*dst_stride, dst_stride, block+(1<<6), qmat, ac_mask & 2);
+            ac_mask >>= 2;
             block += 2*64;
             dst += 8;
         }
