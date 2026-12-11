@@ -29,6 +29,7 @@
 #include "config_components.h"
 
 #include "libavutil/internal.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/pixdesc.h"
@@ -51,10 +52,25 @@
 #define ALPHA_SHIFT_16_TO_12(alpha_val) (alpha_val >> 4)
 #define ALPHA_SHIFT_8_TO_12(alpha_val)  ((alpha_val << 4) | (alpha_val >> 4))
 
+/* unpack_alpha() may write up to ALPHA_FILL_PADDING - 1 samples past the end */
+#define ALPHA_FILL_PADDING 8
+
+static av_always_inline unsigned alpha_scale(unsigned alpha_val, const int num_bits,
+                                             const int decode_precision)
+{
+    if (num_bits == 16)
+        return decode_precision == 10 ? ALPHA_SHIFT_16_TO_10(alpha_val)
+                                      : ALPHA_SHIFT_16_TO_12(alpha_val);
+    else
+        return decode_precision == 10 ? ALPHA_SHIFT_8_TO_10(alpha_val)
+                                      : ALPHA_SHIFT_8_TO_12(alpha_val);
+}
+
 static void inline unpack_alpha(GetBitContext *gb, uint16_t *dst, int num_coeffs,
                                 const int num_bits, const int decode_precision) {
     const int mask = (1 << num_bits) - 1;
-    int i, idx, val, alpha_val;
+    int idx, val, alpha_val;
+    unsigned out;
 
     idx       = 0;
     alpha_val = mask;
@@ -71,19 +87,8 @@ static void inline unpack_alpha(GetBitContext *gb, uint16_t *dst, int num_coeffs
                     val = -val;
             }
             alpha_val = (alpha_val + val) & mask;
-            if (num_bits == 16) {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_16_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_16_TO_12(alpha_val);
-                }
-            } else {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_8_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_8_TO_12(alpha_val);
-                }
-            }
+            out = alpha_scale(alpha_val, num_bits, decode_precision);
+            dst[idx++] = out;
             if (idx >= num_coeffs)
                 break;
         } while (get_bits_left(gb)>0 && get_bits1(gb));
@@ -92,22 +97,19 @@ static void inline unpack_alpha(GetBitContext *gb, uint16_t *dst, int num_coeffs
             val = get_bits(gb, 11);
         if (idx + val > num_coeffs)
             val = num_coeffs - idx;
-        if (num_bits == 16) {
-            for (i = 0; i < val; i++) {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_16_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_16_TO_12(alpha_val);
-                }
-            }
-        } else {
-            for (i = 0; i < val; i++) {
-                if (decode_precision == 10) {
-                    dst[idx++] = ALPHA_SHIFT_8_TO_10(alpha_val);
-                } else { /* 12b */
-                    dst[idx++] = ALPHA_SHIFT_8_TO_12(alpha_val);
-                }
-            }
+        if (val > 0) {
+            /* Fill the run 8 samples at a time; this may overwrite up to
+             * ALPHA_FILL_PADDING - 1 samples after it, which are either
+             * rewritten by what follows or lie in the padding of dst. */
+            const uint64_t v = out * UINT64_C(0x0001000100010001);
+            uint16_t *p = dst + idx;
+            const uint16_t *const end = p + val;
+            do {
+                AV_WN64(p,     v);
+                AV_WN64(p + 4, v);
+                p += 8;
+            } while (p < end);
+            idx += val;
         }
     } while (idx < num_coeffs);
 }
@@ -633,12 +635,10 @@ static void decode_slice_alpha(const ProresContext *ctx,
 {
     GetBitContext gb;
     int i;
-    LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
+    LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64 + ALPHA_FILL_PADDING]);
     int16_t *block;
 
-    for (i = 0; i < blocks_per_slice<<2; i++)
-        ctx->bdsp.clear_block(blocks+(i<<6));
-
+    /* unpack_alpha() always writes all the samples of the slice */
     init_get_bits(&gb, buf, buf_size << 3);
 
     if (ctx->alpha_info == 2) {
